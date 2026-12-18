@@ -138,9 +138,10 @@ the examples, and the generated docs. Things worth knowing:
   is AutoPilot's default, not what was kept), and `null` turns it off. So
   it is a single nested attribute whose fields all have AutoPilot's
   defaults in the schema (`events` `opened` and `ready_for_review`,
-  `workflows` none, `max_per_day` 50, the flags false), a change to any
-  field sends every one, and removing it sends `null`. The exceptions are
-  `gate`, `own_prs` and `bots` (below), and `workflows`, sent sorted and
+  `workflows` none, `max_per_day` 50, `daily_cap` true, `max_per_pr` 10,
+  the other flags false), a change to any field sends every one, and
+  removing it sends `null`. The exceptions are `gate`, `own_prs`, `bots`,
+  `daily_cap` and `max_per_pr` (below), and `workflows`, sent sorted and
   each once, and only when it lists some: none is AutoPilot's default, and
   an AutoPilot that predates the field refuses it, so an app that lists
   none still works there. `events` is
@@ -231,6 +232,42 @@ the examples, and the generated docs. Things worth knowing:
   AutoPilot's sorted order, after `approve_up_to` and before `can_decide`,
   and keeps a list set from outside a write without the logins that don't
   read, as AutoPilot reads a stored one.
+- An app's `auto_review.daily_cap` says whether `max_per_day` holds its
+  automatic reviews back. `false` lets them run past it: AutoPilot still
+  checks, keeps and shows `max_per_day`, but doesn't enforce it, so the
+  Claude seats' usage limits are what hold them back. `max_per_pr` (below)
+  holds whatever `daily_cap` says, and the docs say so, so a reader of
+  `daily_cap = false` knows a runaway pull request is still bounded.
+  AutoPilot takes `true` or `false` (anything else, `null`
+  included, is refused at `/auto_review/daily_cap`), and a field left out
+  is `true`. It has no rule that spans fields. In the schema it is a flag
+  with the default `true`, so an answer of `true`, or one without the
+  field, plans nothing. It is the mirror of `gate`: sent only when `false`,
+  never as `true`, so an app that keeps the cap still works with an
+  AutoPilot that predates the field, and going back to `true` just leaves
+  it out. The client reads it as `*bool`, nil being on
+  (`AutoReview.DailyCapOn`). The fake keeps it as `DailyCapOff`, so its
+  zero value is the default, reads it in AutoPilot's sorted order, after
+  `can_decide_own_pr` and before `events`, and shows it in every
+  `auto_review`.
+- An app's `auto_review.max_per_pr` is the most automatic reviews of any
+  one pull request in 24 hours: a whole number from 1 to 50 (anything else,
+  `null` included, is refused at `/auto_review/max_per_pr`), and a field
+  left out is AutoPilot's default, 10 (`client.DefaultMaxPerPR`, and
+  `defaultAutoPerPR` in the fake). It holds whatever `daily_cap` says. In
+  the schema it is a number with that default, so an answer of the
+  default, or one without the field, plans nothing. Unlike the flags, it is
+  sent only when the configuration sets it, even to the default (`Create`
+  and `Update` read `req.Config`, since the plan can't tell a default from
+  a value set to it), so an app that leaves it out still works with an
+  AutoPilot that predates the field, and one that sets it can pin a number
+  that a later change of AutoPilot's default won't move. The client reads
+  it as 0 for none (`AutoReview.MaxPerPROrDefault`). If AutoPilot's default
+  changes, change both constants and the docs with it: a provider whose
+  default differs from AutoPilot's plans a change on every run for an app
+  that leaves it out, and its applies fail with an inconsistent result. The fake reads it in AutoPilot's sorted order, after
+  `max_per_day` and before `own_prs`, shows it in every `auto_review`, and
+  keeps one set from outside a write as 0 as the default.
 - An app's `review_also_reads` lists other repositories, `owner/name`, that
   the reviews of the app's own repositories also read, read-only. Each is
   checked step for step with AutoPilot's own rule (`validRepo`, in the

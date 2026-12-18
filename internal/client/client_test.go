@@ -1017,7 +1017,9 @@ func TestGetApp_WithoutGitHubLogins(t *testing.T) {
 // or null, which an AutoPilot that predates them would refuse. The gate is
 // sent only when on, never as false, and own_prs only as pass or review,
 // never as wait or empty, for the same reason. The bots are sent as the
-// workflows are.
+// workflows are. The daily cap is sent only when off, never as true or nil,
+// and the cap on each pull request only when set (not zero), even to the
+// default, for the same reason.
 func TestUpdateApp_SendsAutoReview(t *testing.T) {
 	var bodies []string
 	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1059,6 +1061,13 @@ func TestUpdateApp_SendsAutoReview(t *testing.T) {
 			Events: []string{"opened"}, MaxPerDay: 50, Bots: []string{"renovate[bot]", "Dependabot[bot]", "renovate[bot]"},
 		}}},
 		{AutoReview: &AutoReviewSetting{On: &AutoReview{Events: []string{"opened"}, MaxPerDay: 50, Bots: []string{}}}},
+		{AutoReview: &AutoReviewSetting{On: &AutoReview{Events: []string{"opened"}, MaxPerDay: 50, DailyCap: new(false)}}},
+		{AutoReview: &AutoReviewSetting{On: &AutoReview{Events: []string{"opened"}, MaxPerDay: 50, DailyCap: new(true)}}},
+		{AutoReview: &AutoReviewSetting{On: &AutoReview{Events: []string{"opened"}, MaxPerDay: 50, MaxPerPR: 3}}},
+		{AutoReview: &AutoReviewSetting{On: &AutoReview{Events: []string{"opened"}, MaxPerDay: 50, MaxPerPR: DefaultMaxPerPR}}},
+		{AutoReview: &AutoReviewSetting{On: &AutoReview{
+			Events: []string{"opened"}, MaxPerDay: 50, DailyCap: new(false), MaxPerPR: 50,
+		}}},
 	} {
 		if _, err := c.UpdateApp(ctx, "billing", spec, 1); err != nil {
 			t.Fatal(err)
@@ -1078,6 +1087,11 @@ func TestUpdateApp_SendsAutoReview(t *testing.T) {
 		`{"auto_review":{"approve_up_to":null,"can_decide":true,"can_decide_own_pr":false,"events":["opened","ready_for_review","synchronize"],"gate":true,"max_per_day":50}}`,
 		`{"auto_review":{"approve_up_to":null,"bots":["Dependabot[bot]","renovate[bot]"],"can_decide":false,"can_decide_own_pr":false,"events":["opened"],"max_per_day":50}}`,
 		`{"auto_review":{"approve_up_to":null,"can_decide":false,"can_decide_own_pr":false,"events":["opened"],"max_per_day":50}}`,
+		`{"auto_review":{"approve_up_to":null,"can_decide":false,"can_decide_own_pr":false,"daily_cap":false,"events":["opened"],"max_per_day":50}}`,
+		`{"auto_review":{"approve_up_to":null,"can_decide":false,"can_decide_own_pr":false,"events":["opened"],"max_per_day":50}}`,
+		`{"auto_review":{"approve_up_to":null,"can_decide":false,"can_decide_own_pr":false,"events":["opened"],"max_per_day":50,"max_per_pr":3}}`,
+		`{"auto_review":{"approve_up_to":null,"can_decide":false,"can_decide_own_pr":false,"events":["opened"],"max_per_day":50,"max_per_pr":10}}`,
+		`{"auto_review":{"approve_up_to":null,"can_decide":false,"can_decide_own_pr":false,"daily_cap":false,"events":["opened"],"max_per_day":50,"max_per_pr":50}}`,
 	}
 	if len(bodies) != len(want) {
 		t.Fatalf("%d bodies sent, want %d", len(bodies), len(want))
@@ -1157,6 +1171,21 @@ func TestAppSpec_AutoReviewReflectedIn(t *testing.T) {
 		{set(on(func(a *AutoReview) { a.Bots = []string{"Renovate[bot]"} })),
 			&App{AutoReview: on(func(a *AutoReview) { a.Bots = []string{"renovate[bot]"} })}, false},
 		{set(on(func(a *AutoReview) { a.Bots = []string{} })), &App{AutoReview: on(same)}, true},
+		// The daily cap off is a change, and on is on whether it is sent,
+		// answered or left out.
+		{set(on(func(a *AutoReview) { a.DailyCap = new(false) })), &App{AutoReview: on(same)}, false},
+		{set(on(same)), &App{AutoReview: on(func(a *AutoReview) { a.DailyCap = new(false) })}, false},
+		{set(on(func(a *AutoReview) { a.DailyCap = new(false) })),
+			&App{AutoReview: on(func(a *AutoReview) { a.DailyCap = new(false) })}, true},
+		{set(on(func(a *AutoReview) { a.DailyCap = new(true) })), &App{AutoReview: on(same)}, true},
+		{set(on(same)), &App{AutoReview: on(func(a *AutoReview) { a.DailyCap = new(true) })}, true},
+		// The cap on each pull request is a change between numbers, and the
+		// default is the default whether it is sent, answered or left out.
+		{set(on(func(a *AutoReview) { a.MaxPerPR = 3 })), &App{AutoReview: on(same)}, false},
+		{set(on(same)), &App{AutoReview: on(func(a *AutoReview) { a.MaxPerPR = 3 })}, false},
+		{set(on(func(a *AutoReview) { a.MaxPerPR = 3 })), &App{AutoReview: on(func(a *AutoReview) { a.MaxPerPR = 3 })}, true},
+		{set(on(same)), &App{AutoReview: on(func(a *AutoReview) { a.MaxPerPR = DefaultMaxPerPR })}, true},
+		{set(on(func(a *AutoReview) { a.MaxPerPR = DefaultMaxPerPR })), &App{AutoReview: on(same)}, true},
 		{set(nil), &App{AutoReview: on(same)}, false},
 		{set(nil), &App{}, true},
 		{AppSpec{}, &App{AutoReview: on(same)}, true},
@@ -1172,7 +1201,8 @@ func TestAppSpec_AutoReviewReflectedIn(t *testing.T) {
 // reviews, and an AutoPilot that predates it answers without it: both read
 // as none. A ceiling of null reads as none, and so do workflows and bots
 // left out, as an AutoPilot that predates them answers; a gate left out
-// reads as off, and own_prs left out as wait.
+// reads as off, own_prs left out as wait, the daily cap left out as on, and
+// the cap on each pull request left out as the default.
 func TestGetApp_AutoReview(t *testing.T) {
 	answers := []map[string]any{
 		{"name": "billing", "lock_version": 1},
@@ -1196,7 +1226,7 @@ func TestGetApp_AutoReview(t *testing.T) {
 		if i == 2 && (a.AutoReview == nil || !slices.Equal(a.AutoReview.Events, []string{"opened", "synchronize"}) ||
 			a.AutoReview.MaxPerDay != 10 || !a.AutoReview.CanDecide || a.AutoReview.CanDecideOwnPR || a.AutoReview.ApproveUpTo != "" ||
 			len(a.AutoReview.Workflows) != 0 || a.AutoReview.Gate || a.AutoReview.OwnPRsOrWait() != OwnPRsWait ||
-			len(a.AutoReview.Bots) != 0) {
+			len(a.AutoReview.Bots) != 0 || !a.AutoReview.DailyCapOn() || a.AutoReview.MaxPerPROrDefault() != DefaultMaxPerPR) {
 			t.Errorf("auto_review = %+v", a.AutoReview)
 		}
 	}
@@ -1259,6 +1289,26 @@ func TestGetApp_AutoReview(t *testing.T) {
 		}
 		if a.AutoReview == nil || !slices.Equal(a.AutoReview.Bots, bots) {
 			t.Errorf("auto_review = %+v, want bots %v", a.AutoReview, bots)
+		}
+	}
+	// The daily cap and the cap on each pull request read as answered.
+	for _, c := range []struct {
+		dailyCap bool
+		perPR    int64
+	}{{true, 10}, {false, 3}, {false, 50}} {
+		cl, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeRecord(w, http.StatusOK, map[string]any{"name": "billing", "lock_version": 1, "auto_review": map[string]any{
+				"events": []string{"opened"}, "workflows": []string{}, "max_per_day": 50, "can_decide": false,
+				"can_decide_own_pr": false, "approve_up_to": nil, "gate": false, "own_prs": "wait", "bots": []string{},
+				"daily_cap": c.dailyCap, "max_per_pr": c.perPR,
+			}})
+		}))
+		a, err := cl.GetApp(context.Background(), "billing")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.AutoReview == nil || a.AutoReview.DailyCapOn() != c.dailyCap || a.AutoReview.MaxPerPROrDefault() != c.perPR {
+			t.Errorf("auto_review = %+v, want daily_cap %v and max_per_pr %d", a.AutoReview, c.dailyCap, c.perPR)
 		}
 	}
 }

@@ -86,8 +86,10 @@ var AutoEvents = []string{"opened", "ready_for_review", "synchronize"}
 // with no label, as the app's own service identity, and a GitHub Actions
 // workflow it lists may ask for one. AutoPilot takes it as one setting: a
 // write sends every field (the workflows and the bots only when there are
-// some, the gate only when it is on, and own_prs only when it isn't wait),
-// and a field it leaves out is AutoPilot's default, not what was kept.
+// some, the gate only when it is on, own_prs only when it isn't wait, the
+// daily cap only when it is off, and the cap on each pull request only when
+// the configuration sets it), and a field it leaves out is AutoPilot's
+// default, not what was kept.
 type AutoReview struct {
 	// Events are the actions that start one: some of AutoEvents. Empty only
 	// with Workflows.
@@ -99,8 +101,17 @@ type AutoReview struct {
 	// nil, when the AutoPilot predates the field) is none.
 	Workflows []string `json:"workflows"`
 	// MaxPerDay is the most automatic reviews of the app's repositories in 24
-	// hours, from 1 to 200.
+	// hours, from 1 to 200. It holds them back only while DailyCap is on.
 	MaxPerDay int64 `json:"max_per_day"`
+	// DailyCap is whether MaxPerDay holds them back. Off, MaxPerDay is kept
+	// but not enforced; MaxPerPR still holds. Nil (when the AutoPilot
+	// predates the field) is on, its default; read it with DailyCapOn.
+	DailyCap *bool `json:"daily_cap"`
+	// MaxPerPR is the most automatic reviews of any one pull request in 24
+	// hours, from 1 to 50, whatever DailyCap says. Zero is AutoPilot's
+	// default, DefaultMaxPerPR: a write leaves it out, and an AutoPilot that
+	// predates the field answers without it. Read it with MaxPerPROrDefault.
+	MaxPerPR int64 `json:"max_per_pr"`
 	// CanDecide lets them approve or request changes.
 	CanDecide bool `json:"can_decide"`
 	// CanDecideOwnPR lets them decide, with CanDecide, on a pull request that
@@ -149,6 +160,24 @@ func (a AutoReview) OwnPRsOrWait() string {
 	}
 	return a.OwnPRs
 }
+
+// DefaultMaxPerPR is AutoPilot's cap on the automatic reviews of any one
+// pull request in 24 hours, for an app that doesn't set max_per_pr.
+const DefaultMaxPerPR int64 = 10
+
+// MaxPerPROrDefault is the cap on the automatic reviews of any one pull
+// request, with none (left out, or an AutoPilot that predates the field)
+// read as DefaultMaxPerPR.
+func (a AutoReview) MaxPerPROrDefault() int64 {
+	if a.MaxPerPR == 0 {
+		return DefaultMaxPerPR
+	}
+	return a.MaxPerPR
+}
+
+// DailyCapOn reports whether max_per_day holds the automatic reviews back,
+// with none (an AutoPilot that predates the field) read as on.
+func (a AutoReview) DailyCapOn() bool { return a.DailyCap == nil || *a.DailyCap }
 
 // AutoReviewSetting is a write of an app's automatic reviews: On to turn
 // them on or change them, or a nil On to take them away (sent as null).
@@ -365,14 +394,17 @@ func (s AppSpec) fields() Fields {
 // an accepts entry's flags, the knobs are sent even when off: every
 // AutoPilot that takes auto_review knows those five fields, and the body
 // then says exactly what the plan does, not what AutoPilot's defaults would.
-// The workflows, the bots, the gate and own_prs are the exceptions: the
-// workflows and the bots sent sorted and each once, and only when there are
-// some, never as [] or null; the gate only when it is on, never as false;
-// and own_prs only when it is pass or review, never as wait. AutoPilot's
-// default for each is none, off or wait, which a write that leaves it out
-// gets, and an AutoPilot that predates one refuses the field, so an app that
-// lists no workflow and no bot, has no gate and leaves own_prs at wait still
-// works with it.
+// The workflows, the bots, the gate, own_prs, the daily cap and the cap on
+// each pull request are the exceptions: the workflows and the bots sent
+// sorted and each once, and only when there are some, never as [] or null;
+// the gate only when it is on, never as false; own_prs only when it is pass
+// or review, never as wait; the daily cap only when it is off, never as
+// true; and the cap on each pull request only when it is set (not zero).
+// AutoPilot's default for each is none, off, wait, on or its own number,
+// which a write that leaves it out gets, and an AutoPilot that predates one
+// refuses the field, so an app that lists no workflow and no bot, has no
+// gate, leaves own_prs at wait, keeps the daily cap and leaves the cap on
+// each pull request out still works with it.
 func autoReviewBody(a AutoReview) map[string]any {
 	body := map[string]any{
 		"events":            normalizeEvents(a.Events),
@@ -389,6 +421,12 @@ func autoReviewBody(a AutoReview) map[string]any {
 	}
 	if own := a.OwnPRsOrWait(); own != OwnPRsWait {
 		body["own_prs"] = own
+	}
+	if !a.DailyCapOn() {
+		body["daily_cap"] = false
+	}
+	if a.MaxPerPR != 0 {
+		body["max_per_pr"] = a.MaxPerPR
 	}
 	if bots := sortedUnique(a.Bots); len(bots) > 0 {
 		body["bots"] = bots
@@ -424,7 +462,8 @@ func normalizeEvents(events []string) []string {
 
 // sameAutoReview reports whether two settings of automatic reviews are the
 // same, nil being none. No workflows or bots, nil or empty, is the same
-// either way, and so is own_prs wait, sent or answered, or left out.
+// either way, and so is own_prs wait, the daily cap on and the default cap
+// on each pull request, sent or answered, or left out.
 func sameAutoReview(x, y *AutoReview) bool {
 	if x == nil || y == nil {
 		return x == y
@@ -432,8 +471,8 @@ func sameAutoReview(x, y *AutoReview) bool {
 	return slices.Equal(normalizeEvents(x.Events), normalizeEvents(y.Events)) &&
 		slices.Equal(sortedUnique(x.Workflows), sortedUnique(y.Workflows)) && x.MaxPerDay == y.MaxPerDay &&
 		x.CanDecide == y.CanDecide && x.CanDecideOwnPR == y.CanDecideOwnPR && x.ApproveUpTo == y.ApproveUpTo &&
-		x.Gate == y.Gate && x.OwnPRsOrWait() == y.OwnPRsOrWait() &&
-		slices.Equal(sortedUnique(x.Bots), sortedUnique(y.Bots))
+		x.Gate == y.Gate && x.OwnPRsOrWait() == y.OwnPRsOrWait() && x.DailyCapOn() == y.DailyCapOn() &&
+		x.MaxPerPROrDefault() == y.MaxPerPROrDefault() && slices.Equal(sortedUnique(x.Bots), sortedUnique(y.Bots))
 }
 
 // Empty reports whether the spec would send nothing.

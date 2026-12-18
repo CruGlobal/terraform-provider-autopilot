@@ -958,6 +958,28 @@ func TestAutoReview_Refused(t *testing.T) {
 		{map[string]any{"own_prs": "pass", "gate": true}, "/auto_review/gate"},
 		{map[string]any{"own_prs": "review", "gate": true, "can_decide": true}, "/auto_review/gate"},
 		{map[string]any{"own_prs": "pass", "can_decide": true, "events": []string{}}, "/auto_review/own_prs"},
+		{map[string]any{"daily_cap": "yes"}, "/auto_review/daily_cap"},
+		{map[string]any{"daily_cap": "false"}, "/auto_review/daily_cap"},
+		{map[string]any{"daily_cap": nil}, "/auto_review/daily_cap"},
+		{map[string]any{"daily_cap": 0}, "/auto_review/daily_cap"},
+		{map[string]any{"daily_cap": []bool{false}}, "/auto_review/daily_cap"},
+		// Read in its place, after can_decide_own_pr and before events.
+		{map[string]any{"daily_cap": "yes", "can_decide_own_pr": "yes"}, "/auto_review/can_decide_own_pr"},
+		{map[string]any{"daily_cap": "yes", "events": "opened"}, "/auto_review/daily_cap"},
+		{map[string]any{"max_per_pr": 0}, "/auto_review/max_per_pr"},
+		{map[string]any{"max_per_pr": -1}, "/auto_review/max_per_pr"},
+		{map[string]any{"max_per_pr": 51}, "/auto_review/max_per_pr"},
+		{map[string]any{"max_per_pr": 2.5}, "/auto_review/max_per_pr"},
+		{map[string]any{"max_per_pr": "10"}, "/auto_review/max_per_pr"},
+		{map[string]any{"max_per_pr": nil}, "/auto_review/max_per_pr"},
+		{map[string]any{"max_per_pr": true}, "/auto_review/max_per_pr"},
+		// Read in its place, after max_per_day and before own_prs.
+		{map[string]any{"max_per_pr": 0, "max_per_day": 0}, "/auto_review/max_per_day"},
+		{map[string]any{"max_per_pr": 0, "own_prs": "approve"}, "/auto_review/max_per_pr"},
+		// Neither has a rule that spans fields: a bad one is named before
+		// the gate's, own_prs' and the events' rules.
+		{map[string]any{"max_per_pr": 0, "gate": true}, "/auto_review/max_per_pr"},
+		{map[string]any{"daily_cap": nil, "events": []string{}}, "/auto_review/daily_cap"},
 	}
 	for _, c := range cases {
 		st, body := call(t, s, http.MethodPost, "/v1/admin/apps", "", map[string]any{"name": "billing", "auto_review": c.auto})
@@ -982,7 +1004,7 @@ func TestAutoReview_Kept(t *testing.T) {
 	st, body = call(t, s, http.MethodPatch, "/v1/admin/apps/billing", "1", map[string]any{"auto_review": map[string]any{}})
 	expect(t, "every default", st, http.StatusOK, body)
 	want := map[string]any{
-		"events": []any{"opened", "ready_for_review"}, "workflows": []any{}, "max_per_day": float64(50),
+		"events": []any{"opened", "ready_for_review"}, "workflows": []any{}, "max_per_day": float64(50), "daily_cap": true, "max_per_pr": float64(10),
 		"can_decide": false, "can_decide_own_pr": false, "approve_up_to": nil, "gate": false, "own_prs": "wait", "bots": []any{},
 	}
 	if got, _ := json.Marshal(body["auto_review"]); string(got) != mustJSON(want) {
@@ -1042,7 +1064,7 @@ func TestAutoReview_Gate(t *testing.T) {
 	st, body := call(t, s, http.MethodPost, "/v1/admin/apps", "", made)
 	expect(t, "create with the gate", st, http.StatusCreated, body)
 	want := map[string]any{
-		"events": []any{"opened", "ready_for_review", "synchronize"}, "workflows": []any{}, "max_per_day": float64(50),
+		"events": []any{"opened", "ready_for_review", "synchronize"}, "workflows": []any{}, "max_per_day": float64(50), "daily_cap": true, "max_per_pr": float64(10),
 		"can_decide": true, "can_decide_own_pr": false, "approve_up_to": nil, "gate": true, "own_prs": "wait", "bots": []any{},
 	}
 	if got, _ := json.Marshal(body["auto_review"]); string(got) != mustJSON(want) {
@@ -1104,6 +1126,125 @@ func TestAutoReview_Gate(t *testing.T) {
 	}
 }
 
+// auto_review.daily_cap is true unless sent false, and shown either way; a
+// field of the one setting, a write that leaves it out puts it back to true;
+// true sent is the same as true left out; max_per_day is kept and shown
+// with it off; and a create with it is a retry only with the same. One kept
+// from outside a write is kept as set.
+func TestAutoReview_DailyCap(t *testing.T) {
+	s := New(t)
+	made := map[string]any{"name": "billing", "auto_review": map[string]any{"max_per_day": 5, "daily_cap": false}}
+	st, body := call(t, s, http.MethodPost, "/v1/admin/apps", "", made)
+	expect(t, "create with the daily cap off", st, http.StatusCreated, body)
+	if auto, _ := body["auto_review"].(map[string]any); auto["daily_cap"] != false || auto["max_per_day"] != float64(5) {
+		t.Errorf("auto_review = %v, want daily_cap false and max_per_day 5 shown", body["auto_review"])
+	}
+	if v, _ := s.App("billing"); v.AutoReview == nil || !v.AutoReview.DailyCapOff || v.AutoReview.MaxPerDay != 5 {
+		t.Errorf("auto_review = %+v, want the daily cap off and max_per_day kept", v.AutoReview)
+	}
+	// The same create again is a retry; one with the cap on, sent or left
+	// out, isn't.
+	st, body = call(t, s, http.MethodPost, "/v1/admin/apps", "", made)
+	expect(t, "the same create again", st, http.StatusOK, body)
+	for _, on := range []any{true, nil} {
+		auto := map[string]any{"max_per_day": 5}
+		if on != nil {
+			auto["daily_cap"] = on
+		}
+		st, body = call(t, s, http.MethodPost, "/v1/admin/apps", "", map[string]any{"name": "billing", "auto_review": auto})
+		expect(t, fmt.Sprintf("a create with daily_cap %v", on), st, http.StatusConflict, body)
+	}
+	// A change that leaves auto_review out keeps it.
+	st, body = call(t, s, http.MethodPatch, "/v1/admin/apps/billing", "1", map[string]any{"developers": []string{}})
+	expect(t, "a change without it", st, http.StatusOK, body)
+	if v, _ := s.App("billing"); v.AutoReview == nil || !v.AutoReview.DailyCapOff {
+		t.Errorf("a change that leaves auto_review out turned the daily cap on: %+v", v.AutoReview)
+	}
+	// One that sends auto_review without it turns the cap back on.
+	st, body = call(t, s, http.MethodPatch, "/v1/admin/apps/billing", "1", map[string]any{"auto_review": map[string]any{"max_per_day": 5}})
+	expect(t, "the daily cap left out", st, http.StatusOK, body)
+	if v, _ := s.App("billing"); v.AutoReview == nil || v.AutoReview.DailyCapOff || v.LockVersion != 2 {
+		t.Errorf("auto_review = %+v, lock_version %d, want the daily cap on", v.AutoReview, v.LockVersion)
+	}
+	if auto, _ := body["auto_review"].(map[string]any); auto["daily_cap"] != true {
+		t.Errorf("auto_review = %v, want daily_cap true shown", body["auto_review"])
+	}
+	// true sent is the same as left out, so it changes nothing.
+	st, body = call(t, s, http.MethodPatch, "/v1/admin/apps/billing", "2", map[string]any{"auto_review": map[string]any{
+		"max_per_day": 5, "daily_cap": true,
+	}})
+	expect(t, "the daily cap sent true", st, http.StatusOK, body)
+	if v, _ := s.App("billing"); v.AutoReview == nil || v.AutoReview.DailyCapOff || v.LockVersion != 2 {
+		t.Errorf("auto_review = %+v, lock_version %d, want nothing changed", v.AutoReview, v.LockVersion)
+	}
+
+	// Kept from outside a write, it is kept as set.
+	s.SeedApp(AppView{Name: "ledger", AutoReview: &AutoReview{Events: []string{"opened"}, MaxPerDay: 50, DailyCapOff: true}})
+	if v, _ := s.App("ledger"); v.AutoReview == nil || !v.AutoReview.DailyCapOff {
+		t.Errorf("auto_review = %+v, want the daily cap off", v.AutoReview)
+	}
+}
+
+// auto_review.max_per_pr is the default, 10, unless sent, and shown either
+// way; a field of the one setting, a write that leaves it out puts it back
+// to the default; the default sent is the same as left out; it is kept
+// whether the daily cap is on or off; and a create with it is a retry only
+// with the same. One kept from outside a write as 0 is the default.
+func TestAutoReview_MaxPerPR(t *testing.T) {
+	s := New(t)
+	made := map[string]any{"name": "billing", "auto_review": map[string]any{"max_per_pr": 3}}
+	st, body := call(t, s, http.MethodPost, "/v1/admin/apps", "", made)
+	expect(t, "create with max_per_pr", st, http.StatusCreated, body)
+	if auto, _ := body["auto_review"].(map[string]any); auto["max_per_pr"] != float64(3) {
+		t.Errorf("auto_review = %v, want max_per_pr 3 shown", body["auto_review"])
+	}
+	st, body = call(t, s, http.MethodPost, "/v1/admin/apps", "", made)
+	expect(t, "the same create again", st, http.StatusOK, body)
+	for _, n := range []any{10, nil} {
+		auto := map[string]any{}
+		if n != nil {
+			auto["max_per_pr"] = n
+		}
+		st, body = call(t, s, http.MethodPost, "/v1/admin/apps", "", map[string]any{"name": "billing", "auto_review": auto})
+		expect(t, fmt.Sprintf("a create with max_per_pr %v", n), st, http.StatusConflict, body)
+	}
+	// The ends of the range are taken, beside the daily cap off.
+	for i, n := range []int64{1, 50} {
+		st, body = call(t, s, http.MethodPatch, "/v1/admin/apps/billing", itoa(i+1), map[string]any{"auto_review": map[string]any{
+			"max_per_pr": n, "daily_cap": false,
+		}})
+		expect(t, fmt.Sprintf("max_per_pr %d", n), st, http.StatusOK, body)
+		if v, _ := s.App("billing"); v.AutoReview == nil || v.AutoReview.MaxPerPR != n || !v.AutoReview.DailyCapOff {
+			t.Errorf("auto_review = %+v, want max_per_pr %d beside the daily cap off", v.AutoReview, n)
+		}
+	}
+	// One that sends auto_review without it puts the default back.
+	st, body = call(t, s, http.MethodPatch, "/v1/admin/apps/billing", "3", map[string]any{"auto_review": map[string]any{}})
+	expect(t, "max_per_pr left out", st, http.StatusOK, body)
+	if v, _ := s.App("billing"); v.AutoReview == nil || v.AutoReview.MaxPerPR != 10 || v.LockVersion != 4 {
+		t.Errorf("auto_review = %+v, lock_version %d, want max_per_pr 10", v.AutoReview, v.LockVersion)
+	}
+	if auto, _ := body["auto_review"].(map[string]any); auto["max_per_pr"] != float64(10) {
+		t.Errorf("auto_review = %v, want max_per_pr 10 shown", body["auto_review"])
+	}
+	// The default sent is the same as left out, so it changes nothing.
+	st, body = call(t, s, http.MethodPatch, "/v1/admin/apps/billing", "4", map[string]any{"auto_review": map[string]any{"max_per_pr": 10}})
+	expect(t, "the default sent", st, http.StatusOK, body)
+	if v, _ := s.App("billing"); v.LockVersion != 4 {
+		t.Errorf("lock_version %d, want nothing changed", v.LockVersion)
+	}
+
+	// Kept from outside a write, 0 is the default and any other is kept.
+	s.SeedApp(AppView{Name: "ledger", AutoReview: &AutoReview{Events: []string{"opened"}, MaxPerDay: 50}})
+	if v, _ := s.App("ledger"); v.AutoReview == nil || v.AutoReview.MaxPerPR != 10 {
+		t.Errorf("auto_review = %+v, want max_per_pr 10", v.AutoReview)
+	}
+	s.SeedApp(AppView{Name: "invoices", AutoReview: &AutoReview{Events: []string{"opened"}, MaxPerDay: 50, MaxPerPR: 4}})
+	if v, _ := s.App("invoices"); v.AutoReview == nil || v.AutoReview.MaxPerPR != 4 {
+		t.Errorf("auto_review = %+v, want max_per_pr 4", v.AutoReview)
+	}
+}
+
 // auto_review.own_prs is wait unless sent, and shown either way; a field of
 // the one setting, a write that leaves it out puts it back to wait; wait sent
 // is the same as wait left out; and a create with it is a retry only with
@@ -1128,7 +1269,7 @@ func TestAutoReview_OwnPRs(t *testing.T) {
 	st, body := call(t, s, http.MethodPost, "/v1/admin/apps", "", made)
 	expect(t, "create with own_prs pass", st, http.StatusCreated, body)
 	want := map[string]any{
-		"events": []any{"opened", "ready_for_review", "synchronize"}, "workflows": []any{}, "max_per_day": float64(50),
+		"events": []any{"opened", "ready_for_review", "synchronize"}, "workflows": []any{}, "max_per_day": float64(50), "daily_cap": true, "max_per_pr": float64(10),
 		"can_decide": true, "can_decide_own_pr": false, "approve_up_to": nil, "gate": true, "own_prs": "pass", "bots": []any{},
 	}
 	if got, _ := json.Marshal(body["auto_review"]); string(got) != mustJSON(want) {
@@ -1300,7 +1441,7 @@ func TestAutoReview_WorkflowsKept(t *testing.T) {
 	}})
 	expect(t, "workflows alone", st, http.StatusCreated, body)
 	want := map[string]any{
-		"events": []any{}, "workflows": []any{shared, other, main}, "max_per_day": float64(50),
+		"events": []any{}, "workflows": []any{shared, other, main}, "max_per_day": float64(50), "daily_cap": true, "max_per_pr": float64(10),
 		"can_decide": false, "can_decide_own_pr": false, "approve_up_to": nil, "gate": false, "own_prs": "wait", "bots": []any{},
 	}
 	if got, _ := json.Marshal(body["auto_review"]); string(got) != mustJSON(want) {
@@ -1442,7 +1583,7 @@ func TestAutoReview_BotsKept(t *testing.T) {
 	}})
 	expect(t, "bots", st, http.StatusCreated, body)
 	want := map[string]any{
-		"events": []any{"opened", "ready_for_review"}, "workflows": []any{}, "max_per_day": float64(50),
+		"events": []any{"opened", "ready_for_review"}, "workflows": []any{}, "max_per_day": float64(50), "daily_cap": true, "max_per_pr": float64(10),
 		"can_decide": false, "can_decide_own_pr": false, "approve_up_to": nil, "gate": false, "own_prs": "wait",
 		"bots": []any{"Dependabot[bot]", "renovate[bot]"},
 	}
