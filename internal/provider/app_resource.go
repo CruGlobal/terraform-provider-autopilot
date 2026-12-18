@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 )
@@ -66,6 +67,8 @@ type autoReviewModel struct {
 	Events         types.Set    `tfsdk:"events"`
 	Workflows      types.Set    `tfsdk:"workflows"`
 	MaxPerDay      types.Int64  `tfsdk:"max_per_day"`
+	DailyCap       types.Bool   `tfsdk:"daily_cap"`
+	MaxPerPR       types.Int64  `tfsdk:"max_per_pr"`
 	CanDecide      types.Bool   `tfsdk:"can_decide"`
 	CanDecideOwnPR types.Bool   `tfsdk:"can_decide_own_pr"`
 	ApproveUpTo    types.String `tfsdk:"approve_up_to"`
@@ -78,6 +81,8 @@ var autoReviewAttrTypes = map[string]attr.Type{
 	"events":            types.SetType{ElemType: types.StringType},
 	"workflows":         types.SetType{ElemType: types.StringType},
 	"max_per_day":       types.Int64Type,
+	"daily_cap":         types.BoolType,
+	"max_per_pr":        types.Int64Type,
 	"can_decide":        types.BoolType,
 	"can_decide_own_pr": types.BoolType,
 	"approve_up_to":     types.StringType,
@@ -87,12 +92,15 @@ var autoReviewAttrTypes = map[string]attr.Type{
 }
 
 // The events and the cap an app's automatic reviews have unless it says,
-// the most the cap may be, and the most workflows and bots it may list, as
-// AutoPilot has them.
+// the most the cap and the cap on each pull request may be, and the most
+// workflows and bots it may list, as AutoPilot has them. The cap on each
+// pull request unless it says is client.DefaultMaxPerPR, since the client
+// reads an answer without it as that.
 var (
 	defaultAutoEvents       = []string{"opened", "ready_for_review"}
 	defaultAutoPerDay int64 = 50
 	maxAutoPerDay     int64 = 200
+	maxAutoPerPR      int64 = 50
 	maxAutoWorkflows        = 20
 	maxAutoBots             = 20
 )
@@ -207,9 +215,10 @@ func noneSet(s types.Set) bool { return s.IsNull() || emptySet(s) }
 // autoReviewToObject maps the automatic reviews AutoPilot answered with to
 // state: null for none (or an AutoPilot that predates the field), and every
 // field otherwise, the ceiling null for none, the workflows and the bots
-// empty for none, the gate false when off and own_prs wait when wait (or an
-// AutoPilot that predates any of them). The plan fills each field it leaves
-// out with AutoPilot's default, so the two agree.
+// empty for none, the gate false when off, own_prs wait when wait, the
+// daily cap true when on and the cap on each pull request AutoPilot's default
+// when left out (or an AutoPilot that predates any of them). The plan fills
+// each field it leaves out with AutoPilot's default, so the two agree.
 func autoReviewToObject(a *client.AutoReview) types.Object {
 	if a == nil {
 		return types.ObjectNull(autoReviewAttrTypes)
@@ -218,6 +227,8 @@ func autoReviewToObject(a *client.AutoReview) types.Object {
 		"events":            setFromStrings(a.Events),
 		"workflows":         setFromStrings(a.Workflows),
 		"max_per_day":       types.Int64Value(a.MaxPerDay),
+		"daily_cap":         types.BoolValue(a.DailyCapOn()),
+		"max_per_pr":        types.Int64Value(a.MaxPerPROrDefault()),
 		"can_decide":        types.BoolValue(a.CanDecide),
 		"can_decide_own_pr": types.BoolValue(a.CanDecideOwnPR),
 		"approve_up_to":     optionalString(a.ApproveUpTo),
@@ -230,8 +241,11 @@ func autoReviewToObject(a *client.AutoReview) types.Object {
 // autoReviewFromModel is the automatic reviews the plan holds, as the
 // client sends them: a nil On for none, which takes them away. A value still
 // unknown at apply is an error, never read as none or as a default: none
-// would turn them off, and a default could widen what they may do.
-func autoReviewFromModel(ctx context.Context, m appModel, diags *diag.Diagnostics) *client.AutoReviewSetting {
+// would turn them off, and a default could widen what they may do. The cap
+// on each pull request goes only when the configuration sets it, even to
+// the default, so an app that leaves it out still works with an AutoPilot
+// that predates the field.
+func autoReviewFromModel(ctx context.Context, m appModel, config tfsdk.Config, diags *diag.Diagnostics) *client.AutoReviewSetting {
 	if m.AutoReview.IsUnknown() {
 		unknownAtApply(diags, "auto_review")
 		return nil
@@ -245,15 +259,27 @@ func autoReviewFromModel(ctx context.Context, m appModel, diags *diag.Diagnostic
 		return nil
 	}
 	if auto.Events.IsUnknown() || auto.Workflows.IsUnknown() || auto.MaxPerDay.IsUnknown() ||
-		auto.CanDecide.IsUnknown() || auto.CanDecideOwnPR.IsUnknown() || auto.ApproveUpTo.IsUnknown() ||
+		auto.DailyCap.IsUnknown() || auto.MaxPerPR.IsUnknown() || auto.CanDecide.IsUnknown() ||
+		auto.CanDecideOwnPR.IsUnknown() || auto.ApproveUpTo.IsUnknown() ||
 		auto.Gate.IsUnknown() || auto.OwnPRs.IsUnknown() || auto.Bots.IsUnknown() {
 		unknownAtApply(diags, "auto_review")
 		return nil
+	}
+	var perPR types.Int64
+	diags.Append(config.GetAttribute(ctx, path.Root("auto_review").AtName("max_per_pr"), &perPR)...)
+	if diags.HasError() {
+		return nil
+	}
+	var maxPerPR int64
+	if !perPR.IsNull() {
+		maxPerPR = auto.MaxPerPR.ValueInt64()
 	}
 	return &client.AutoReviewSetting{On: &client.AutoReview{
 		Events:         stringsFromSet(ctx, auto.Events, "auto_review", diags),
 		Workflows:      stringsFromSet(ctx, auto.Workflows, "auto_review", diags),
 		MaxPerDay:      auto.MaxPerDay.ValueInt64(),
+		DailyCap:       new(auto.DailyCap.IsNull() || auto.DailyCap.ValueBool()),
+		MaxPerPR:       maxPerPR,
 		CanDecide:      auto.CanDecide.ValueBool(),
 		CanDecideOwnPR: auto.CanDecideOwnPR.ValueBool(),
 		ApproveUpTo:    auto.ApproveUpTo.ValueString(),
@@ -528,8 +554,9 @@ func (r *appResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 			"service identity, and lets the GitHub Actions workflows it lists ask for those reviews. Its `gate` adds " +
 			"a check that decides, `AutoPilot review gate`, which a ruleset can require, and its `own_prs` says how " +
 			"that check treats the pull requests AutoPilot opens itself. Its `bots` lists the bots whose pull requests " +
-			"it reviews as a person's, which trusts whoever can make those bots open one. It is one setting, and a " +
-			"change to any of its fields sends all of them.\n\n" +
+			"it reviews as a person's, which trusts whoever can make those bots open one. Its `daily_cap` says " +
+			"whether `max_per_day` holds those reviews back, and its `max_per_pr` caps the reviews of each pull " +
+			"request. It is one setting, and a change to any of its fields sends all of them.\n\n" +
 			"`review_also_reads` lets the reviews of the app's repositories read other repositories of the same " +
 			"owner, read-only. Anyone who can push a branch to one of the app's repositories, and anyone who can read " +
 			"its reviews, can see what those repositories hold.\n\n" +
@@ -802,7 +829,7 @@ func (r *appResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 						MarkdownDescription: "The pull request actions that start an automatic review on its own: " +
 							"`opened`, `ready_for_review` (a draft marked ready) and `synchronize` (each push to it). " +
 							"Defaults to `opened` and `ready_for_review`. With `synchronize`, every push is a new head and " +
-							"so a new review, within `max_per_day`. At least one, unless `workflows` lists one: `[]` with " +
+							"so a new review, within `max_per_pr` and, while `daily_cap` is on, `max_per_day`. At least one, unless `workflows` lists one: `[]` with " +
 							"`workflows` means only those workflows ask, and AutoPilot reviews nothing on its own. With " +
 							"`workflows` listed it must be set, even to the default, so the configuration says on purpose " +
 							"whether pull requests are also reviewed when they open.",
@@ -853,14 +880,52 @@ func (r *appResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 					},
 					"max_per_day": schema.Int64Attribute{
 						MarkdownDescription: "The most automatic reviews of this app's repositories in 24 hours, every " +
-							"one AutoPilot recorded counting, however it ended: `1` to `200`. Defaults to `50`. It is their " +
-							"only daily cap: they don't count against a repository's cap on the reviews people ask for " +
-							"(`max_reviews_per_day`), and those don't count against it. Each runs only on one of the " +
-							"organization's Claude seats, one review from GitHub at a time.",
+							"one AutoPilot recorded counting, however it ended: `1` to `200`. Defaults to `50`. It holds " +
+							"them back only while `daily_cap` is `true`, its default; with `daily_cap = false` it is still " +
+							"checked and kept, but not enforced. Apart from `max_per_pr`, the cap on each pull request, " +
+							"it is their only daily cap: they don't count against a repository's cap on " +
+							"the reviews people ask for (`max_reviews_per_day`), and those don't count against it. Each " +
+							"runs only on one of the organization's Claude seats, one review from GitHub at a time.",
 						Optional:   true,
 						Computed:   true,
 						Default:    int64default.StaticInt64(defaultAutoPerDay),
 						Validators: []validator.Int64{int64validator.Between(1, maxAutoPerDay)},
+					},
+					"daily_cap": schema.BoolAttribute{
+						MarkdownDescription: "Whether `max_per_day` holds this app's automatic reviews back. Defaults to " +
+							"`true`. With `false`, they run past `max_per_day`: AutoPilot still checks and keeps " +
+							"`max_per_day`, and shows it, but doesn't stop a review for it. They still run only on the " +
+							"organization's Claude seats, so the seats' own usage limits are then what hold them back. " +
+							"Either way, `max_per_pr` still caps the automatic reviews of any one pull request, so a " +
+							"runaway pull request, such as one pushed to over and over with `synchronize` in `events`, is " +
+							"still bounded. `false` needs an AutoPilot that knows the " +
+							"field; an older one refuses it with a 422. `true` is never sent, so an app that leaves it at " +
+							"`true` works with any AutoPilot that takes `auto_review`. An AutoPilot rolled back past the " +
+							"field holds the app's automatic reviews to `max_per_day` again, refuses every write that sends " +
+							"it, and drops it on any write it takes to the app. Meanwhile the provider reads it as `true`, " +
+							"so a configuration that sets `false` plans a change on every run and its applies fail until " +
+							"it is taken out or AutoPilot is rolled forward.",
+						Optional: true,
+						Computed: true,
+						Default:  booldefault.StaticBool(true),
+					},
+					"max_per_pr": schema.Int64Attribute{
+						MarkdownDescription: fmt.Sprintf("The most automatic reviews of any one pull request of this app's "+
+							"repositories in 24 hours: `1` to `50`. Defaults to AutoPilot's default, `%d`. It always holds, "+
+							"whatever `daily_cap` says, so a runaway pull request, such as one pushed to over and over with "+
+							"`synchronize` in `events`, is still bounded. With `gate`, "+
+							"a head past it gets no review, so its check waits for a writer's approval. It is sent only "+
+							"when the configuration sets it, so an app that leaves it out works with any AutoPilot that "+
+							"takes `auto_review`, and gets AutoPilot's default. Setting it, even to the default, needs an "+
+							"AutoPilot that knows the field; an older one refuses it with a 422. An AutoPilot rolled back "+
+							"past the field ignores it, refuses every write that sends it, and drops it on any write it "+
+							"takes to the app. Meanwhile the provider reads it as the default, so a configuration that "+
+							"sets another number plans a change on every run and its applies fail until it is taken out "+
+							"or AutoPilot is rolled forward.", client.DefaultMaxPerPR),
+						Optional:   true,
+						Computed:   true,
+						Default:    int64default.StaticInt64(client.DefaultMaxPerPR),
+						Validators: []validator.Int64{int64validator.Between(1, maxAutoPerPR)},
 					},
 					"can_decide": schema.BoolAttribute{
 						MarkdownDescription: "Whether automatic reviews may approve or request changes, which can count " +
@@ -902,8 +967,8 @@ func (r *appResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 							"approves, by every rule an approval meets, `approve_up_to` included; it fails where the review asks " +
 							"for changes or its outcome is `fail`; and otherwise it waits, completed as `action_required`, " +
 							"until someone with write access approves the pull request at that head. A head that gets no " +
-							"review, such as one past `max_per_day`, waits too. A pull request of a bot that `bots` lists gets " +
-							"its check from its review, as a person's does. Otherwise a Dependabot pull request's check passes " +
+							"review, such as one past `max_per_day` or `max_per_pr`, waits too. A pull request of a bot " +
+							"that `bots` lists gets its check from its review, as a person's does. Otherwise a Dependabot pull request's check passes " +
 							"with no review, AutoPilot's own pull request's goes as `own_prs` says, and any other bot's waits. A " +
 							"commit at the head of more than one pull request shows the " +
 							"strictest of theirs. Require `AutoPilot review gate`, never the review's own check run, " +
@@ -1548,7 +1613,7 @@ func (r *appResource) Create(ctx context.Context, req resource.CreateRequest, re
 		spec.Size = sizeFromModel(plan, &resp.Diagnostics)
 	}
 	if !plan.AutoReview.IsNull() {
-		spec.AutoReview = autoReviewFromModel(ctx, plan, &resp.Diagnostics)
+		spec.AutoReview = autoReviewFromModel(ctx, plan, req.Config, &resp.Diagnostics)
 	}
 	// Sent only when either is set, so an AutoPilot that predates the fields
 	// still takes an app that leaves both out. An effort alone is sent with
@@ -1667,7 +1732,7 @@ func (r *appResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	// Automatic reviews are one setting too, so a change to any field sends
 	// them whole; removed, they are sent as null, which turns them off.
 	if !plan.AutoReview.Equal(state.AutoReview) {
-		spec.AutoReview = autoReviewFromModel(ctx, plan, &resp.Diagnostics)
+		spec.AutoReview = autoReviewFromModel(ctx, plan, req.Config, &resp.Diagnostics)
 	}
 	// Sent with repos or apart: AutoPilot checks the two against what the
 	// change leaves, so taking a repository and the ones only its owner

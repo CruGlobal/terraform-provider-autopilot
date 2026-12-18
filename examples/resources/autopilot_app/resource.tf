@@ -178,5 +178,15 @@ resource "autopilot_app" "payments" {
     # with none. Never list an AutoPilot GitHub App, this environment's or
     # another's. Needs an AutoPilot release that knows bots.
     bots = ["renovate[bot]"]
+    # Don't hold these reviews to max_per_day. With every push reviewed, a
+    # busy day could pass the cap, and each head past it would wait for a
+    # writer. The Claude seats' usage limits still apply, and max_per_pr
+    # still bounds a pull request that is pushed to over and over.
+    daily_cap = false
+    # Review any one pull request at most 15 times in 24 hours, a few more
+    # than AutoPilot's default of 10, since every push gets its own review.
+    # daily_cap = false and max_per_pr need an AutoPilot release that knows
+    # them.
+    max_per_pr = 15
   }
 }
