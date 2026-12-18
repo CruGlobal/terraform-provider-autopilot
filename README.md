@@ -33,7 +33,7 @@ be applied in either order.
 - [Terraform](https://developer.hashicorp.com/terraform/downloads) 1.11 or
   later: `autopilot_sender` takes its secrets as write-only arguments.
 - An AutoPilot with its admin API set up, and its admin token.
-- [Go](https://golang.org/doc/install) 1.26 or later, only to build from
+- [Go](https://golang.org/doc/install) 1.27 or later, only to build from
   source (the exact version is pinned in [`.tool-versions`](./.tool-versions)).
 
 ## Using the provider
