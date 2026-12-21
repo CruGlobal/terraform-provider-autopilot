@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.12.0](https://github.com/CruGlobal/terraform-provider-autopilot/compare/v0.11.0...v0.12.0) (2026-12-21)
+
+
+### Added
+
+* **app:** add auto_review.daily_cap and max_per_pr, to turn off the daily cap and cap each pull request ([#37](https://github.com/CruGlobal/terraform-provider-autopilot/issues/37)) ([6bf2eda](https://github.com/CruGlobal/terraform-provider-autopilot/commit/6bf2edae9c4be76e34a43a223e0d2fb0bb4e4857))
+
+
+### Changed
+
+* build with Go 1.27.5 and golang.org/x/net v0.64.0 ([#38](https://github.com/CruGlobal/terraform-provider-autopilot/issues/38)) ([28b6e59](https://github.com/CruGlobal/terraform-provider-autopilot/commit/28b6e599e820e09df2cd45a9cefaa0cb12864395))
+
 ## [0.11.0](https://github.com/CruGlobal/terraform-provider-autopilot/compare/v0.10.0...v0.11.0) (2026-11-19)
 
 
