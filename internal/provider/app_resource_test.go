@@ -2842,7 +2842,8 @@ func TestApp_autoReviewLifecycle(t *testing.T) {
 
 // checkAutoReview reads the app from AutoPilot, the fake or a live one, and
 // checks its automatic reviews there (nil for none). own_prs left out of want
-// is wait, and bots left out none.
+// is wait, bots left out none, the daily cap left out on and max_per_pr left
+// out the default.
 func (env *testEnv) checkAutoReview(t *testing.T, name string, want *client.AutoReview) error {
 	app, err := env.apiClient(t).GetApp(context.Background(), name)
 	if err != nil {
@@ -2858,7 +2859,8 @@ func (env *testEnv) checkAutoReview(t *testing.T, name string, want *client.Auto
 	if !slices.Equal(got.Events, want.Events) || !slices.Equal(got.Workflows, want.Workflows) ||
 		got.MaxPerDay != want.MaxPerDay || got.CanDecide != want.CanDecide ||
 		got.CanDecideOwnPR != want.CanDecideOwnPR || got.ApproveUpTo != want.ApproveUpTo || got.Gate != want.Gate ||
-		got.OwnPRsOrWait() != want.OwnPRsOrWait() || !slices.Equal(got.Bots, want.Bots) {
+		got.OwnPRsOrWait() != want.OwnPRsOrWait() || !slices.Equal(got.Bots, want.Bots) ||
+		got.DailyCapOn() != want.DailyCapOn() || got.MaxPerPROrDefault() != want.MaxPerPROrDefault() {
 		return fmt.Errorf("auto_review = %+v at AutoPilot, want %+v", *got, *want)
 	}
 	return nil
@@ -5901,6 +5903,715 @@ func TestApp_reviewAlsoReadsRefusedByAutoPilot(t *testing.T) {
 				hcl("example-org/infra"), hcl("example-org/modules"))),
 			ExpectError: expectErr("Error creating AutoPilot app ... review_also_reads = ... may not reach that repository"),
 		}},
+	})
+}
+
+// update is a plan check that the app changes in place.
+var update = resource.ConfigPlanChecks{
+	PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(appRes, plancheck.ResourceActionUpdate)},
+}
+
+// noChange is a plan check that nothing changes.
+var noChange = resource.ConfigPlanChecks{
+	PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+}
+
+// The daily cap is on unless set: left out, it reads back true and plans
+// nothing; false reads back false and plans nothing; a change to another
+// field keeps it off, and max_per_day is kept while it is off; true, or left
+// out, turns it back on and plans nothing after; and removing auto_review
+// turns everything off.
+func TestApp_autoReviewDailyCapLifecycle(t *testing.T) {
+	env := newTestEnv(t)
+	name := randName()
+	config := func(auto string) string { return appConfig(env, name, "  auto_review = "+auto) }
+	check := func(dailyCap string, want client.AutoReview) resource.TestCheckFunc {
+		want.Events = []string{"opened", "ready_for_review"}
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(appRes, "auto_review.daily_cap", dailyCap),
+			func(*terraform.State) error { return env.checkAutoReview(t, name, &want) },
+		)
+	}
+	runTest(t, resource.TestCase{
+		CheckDestroy: checkAppsGone(t, env),
+		Steps: []resource.TestStep{
+			{Config: config(`{}`), Check: check("true", client.AutoReview{MaxPerDay: 50})},
+			{Config: config(`{}`), ConfigPlanChecks: noChange},
+			{
+				Config:           config(`{ daily_cap = false }`),
+				ConfigPlanChecks: update,
+				Check:            check("false", client.AutoReview{MaxPerDay: 50, DailyCap: new(false)}),
+			},
+			{Config: config(`{ daily_cap = false }`), ConfigPlanChecks: noChange},
+			{
+				// A change to another field keeps it off, and max_per_day is
+				// kept beside it.
+				Config: config(`{ daily_cap = false, max_per_day = 10 }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(appRes, "auto_review.max_per_day", "10"),
+					check("false", client.AutoReview{MaxPerDay: 10, DailyCap: new(false)}),
+				),
+			},
+			{
+				// false back to true.
+				Config:           config(`{ daily_cap = true, max_per_day = 10 }`),
+				ConfigPlanChecks: update,
+				Check:            check("true", client.AutoReview{MaxPerDay: 10}),
+			},
+			{
+				// Left out is true, its default.
+				Config:           config(`{ max_per_day = 10 }`),
+				ConfigPlanChecks: noChange,
+			},
+			{
+				Config:           config(`{ daily_cap = false, max_per_day = 10 }`),
+				ConfigPlanChecks: update,
+				Check:            check("false", client.AutoReview{MaxPerDay: 10, DailyCap: new(false)}),
+			},
+			{
+				// Taken out of the configuration, it goes back to true.
+				Config:           config(`{ max_per_day = 10 }`),
+				ConfigPlanChecks: update,
+				Check:            check("true", client.AutoReview{MaxPerDay: 10}),
+			},
+			{Config: config(`{ max_per_day = 10 }`), PlanOnly: true},
+			{
+				Config:           appConfig(env, name, ""),
+				ConfigPlanChecks: update,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(appRes, "auto_review"),
+					func(*terraform.State) error { return env.checkAutoReview(t, name, nil) },
+				),
+			},
+		},
+	})
+}
+
+// The daily cap is sent only when off, as false: a create and a change that
+// turn it off send it, a change to another field while it is off sends it
+// again, and one that turns it on leaves it out, never sending true, so an
+// AutoPilot that predates the field still takes an app without it.
+func TestApp_autoReviewDailyCapSent(t *testing.T) {
+	env := newTestEnv(t)
+	env.requireFake(t)
+	name := randName()
+	lastBody := func() string {
+		patches := env.fake.RequestsMatching(http.MethodPatch, "/v1/admin/apps/"+name)
+		return mustJSON(t, requestBody(t, patches[len(patches)-1]))
+	}
+	const head = `{"approve_up_to":null,"can_decide":false,"can_decide_own_pr":false,`
+	const events = `"events":["opened","ready_for_review"]`
+	expectBody := func(want string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if got := lastBody(); got != want {
+				return fmt.Errorf("body = %s, want %s", got, want)
+			}
+			return nil
+		}
+	}
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: appConfig(env, name, `  auto_review = { daily_cap = false }`),
+				Check: func(*terraform.State) error {
+					post := env.fake.RequestsMatching(http.MethodPost, "/v1/admin/apps")[0]
+					want := head + `"daily_cap":false,` + events + `,"max_per_day":50}`
+					if got := mustJSON(t, requestBody(t, post)["auto_review"]); got != want {
+						return fmt.Errorf("auto_review = %s, want %s", got, want)
+					}
+					return nil
+				},
+			},
+			{
+				Config: appConfig(env, name, `  auto_review = { daily_cap = false, max_per_day = 5 }`),
+				Check:  expectBody(`{"auto_review":` + head + `"daily_cap":false,` + events + `,"max_per_day":5}}`),
+			},
+			{
+				Config: appConfig(env, name, `  auto_review = { daily_cap = true, max_per_day = 5 }`),
+				Check:  expectBody(`{"auto_review":` + head + events + `,"max_per_day":5}}`),
+			},
+			{
+				// With the cap on, a change to another field never sends it.
+				Config: appConfig(env, name, `  auto_review = { max_per_day = 6 }`),
+				Check:  expectBody(`{"auto_review":` + head + events + `,"max_per_day":6}}`),
+			},
+		},
+	})
+	// A create that leaves it out never sends it.
+	other := randName()
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{{
+			Config: appConfig(env, other, `  auto_review = { daily_cap = true }`),
+			Check: func(*terraform.State) error {
+				for _, post := range env.fake.RequestsMatching(http.MethodPost, "/v1/admin/apps") {
+					body := requestBody(t, post)
+					if body["name"] != other {
+						continue
+					}
+					if auto, _ := body["auto_review"].(map[string]any); auto == nil || auto["daily_cap"] != nil {
+						return fmt.Errorf("auto_review = %v, want no daily_cap", body["auto_review"])
+					}
+				}
+				return nil
+			},
+		}},
+	})
+}
+
+// The daily cap turned on or off outside Terraform shows as a change, and
+// the apply puts it back as the configuration says.
+func TestApp_autoReviewDailyCapChangedOutsideTerraformIsPutBack(t *testing.T) {
+	env := newTestEnv(t)
+	env.requireFake(t)
+	cases := []struct {
+		config     string
+		outsideOff bool
+	}{
+		{`  auto_review = { daily_cap = false }`, false},
+		{`  auto_review = {}`, true},
+	}
+	for _, c := range cases {
+		name := randName()
+		config := appConfig(env, name, c.config)
+		runTest(t, resource.TestCase{
+			Steps: []resource.TestStep{
+				{Config: config},
+				{
+					PreConfig: func() {
+						env.fake.ChangeAppOutOfBand(name, func(v *autopilottest.AppView) { v.AutoReview.DailyCapOff = c.outsideOff })
+					},
+					Config:           config,
+					ConfigPlanChecks: update,
+					Check: func(*terraform.State) error {
+						if v, _ := env.fake.App(name); v.AutoReview == nil || v.AutoReview.DailyCapOff == c.outsideOff {
+							return fmt.Errorf("auto_review = %+v, not put back", v.AutoReview)
+						}
+						return nil
+					},
+				},
+				{Config: config, PlanOnly: true},
+			},
+		})
+	}
+}
+
+// An imported app's daily cap is read into state, so a configuration that
+// turns it off plans nothing, and one that leaves it out plans turning it
+// back on.
+func TestApp_importWithAutoReviewDailyCap(t *testing.T) {
+	env := newTestEnv(t)
+	env.requireFake(t)
+	name := randName()
+	env.fake.SeedApp(autopilottest.AppView{
+		Name:       name,
+		AutoReview: &autopilottest.AutoReview{Events: []string{"opened", "ready_for_review"}, MaxPerDay: 50, DailyCapOff: true},
+	})
+	same := appConfig(env, name, `  auto_review = { daily_cap = false }`)
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config:             same,
+				ResourceName:       appRes,
+				ImportState:        true,
+				ImportStateId:      name,
+				ImportStatePersist: true,
+			},
+			{Config: same, ConfigPlanChecks: noChange},
+			{
+				Config:           appConfig(env, name, `  auto_review = {}`),
+				ConfigPlanChecks: update,
+				Check: func(*terraform.State) error {
+					if v, _ := env.fake.App(name); v.AutoReview == nil || v.AutoReview.DailyCapOff {
+						return fmt.Errorf("auto_review = %+v, want the daily cap on", v.AutoReview)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// An AutoPilot that predates the daily cap takes auto_review that leaves it
+// out or sets it to true, and plans nothing after, since its answer without
+// the field reads as on. Rolled back past it, AutoPilot reads as the cap on:
+// a configuration that still turns it off is refused, one that takes it out
+// applies other changes and plans nothing, and once AutoPilot is rolled
+// forward what it kept shows as a change and is put back on.
+func TestApp_autoReviewDailyCapWithAnOlderAutoPilot(t *testing.T) {
+	base := newTestEnv(t)
+	base.requireFake(t)
+	env, older := olderAutoPilot(t, base, "auto_review/daily_cap")
+
+	older.Store(true)
+	for _, auto := range []string{`  auto_review = {}`, `  auto_review = { daily_cap = true }`} {
+		config := appConfig(env, randName(), auto)
+		runTest(t, resource.TestCase{
+			Steps: []resource.TestStep{
+				{Config: config, Check: resource.TestCheckResourceAttr(appRes, "auto_review.daily_cap", "true")},
+				{Config: config, PlanOnly: true},
+			},
+		})
+	}
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{{
+			// A create that turns it off is refused before anything is made.
+			Config:      appConfig(env, randName(), `  auto_review = { daily_cap = false }`),
+			ExpectError: expectErr("auto_review ... doesn't know this field"),
+		}},
+	})
+
+	older.Store(false)
+	name := randName()
+	config := func(dailyCap, dev string) string {
+		return appConfig(env, name, fmt.Sprintf("  developers = %s\n  auto_review = { %s }", hcl(dev), dailyCap))
+	}
+	alice, bob := randLogin(), randLogin()
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{
+			{Config: config("daily_cap = false", alice)},
+			{
+				// Rolled back, a configuration that turns it off is refused.
+				PreConfig:   func() { older.Store(true) },
+				Config:      config("daily_cap = false", alice),
+				ExpectError: expectErr("auto_review ... doesn't know this field"),
+			},
+			{
+				// Taken out, the app reads as having it on, so nothing shows
+				// as a change.
+				Config:           config("", alice),
+				ConfigPlanChecks: noChange,
+			},
+			{
+				// Other changes apply, and nothing is sent for it.
+				Config: config("", bob),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(appRes, "auto_review.daily_cap", "true"),
+					lastAppPatch(t, env, name, map[string]any{"developers": []any{bob}}),
+				),
+			},
+			{Config: config("", bob), PlanOnly: true},
+			{
+				// Rolled forward, what AutoPilot kept is put back on.
+				PreConfig:        func() { older.Store(false) },
+				Config:           config("", bob),
+				ConfigPlanChecks: update,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(appRes, "auto_review.daily_cap", "true"),
+					func(*terraform.State) error {
+						if v, _ := env.fake.App(name); v.AutoReview == nil || v.AutoReview.DailyCapOff {
+							return fmt.Errorf("auto_review = %+v, want the daily cap on", v.AutoReview)
+						}
+						return nil
+					},
+				),
+			},
+			{Config: config("", bob), PlanOnly: true},
+		},
+	})
+}
+
+// max_per_pr is AutoPilot's default unless set: left out, it reads back the
+// default and plans nothing; set, it reads back and plans nothing; a change
+// to another field keeps it, the daily cap off included; taken out, it goes
+// back to the default; set to the default, it plans nothing; and removing
+// auto_review turns everything off.
+func TestApp_autoReviewMaxPerPRLifecycle(t *testing.T) {
+	env := newTestEnv(t)
+	name := randName()
+	config := func(auto string) string { return appConfig(env, name, "  auto_review = "+auto) }
+	check := func(perPR string, want client.AutoReview) resource.TestCheckFunc {
+		want.Events = []string{"opened", "ready_for_review"}
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(appRes, "auto_review.max_per_pr", perPR),
+			func(*terraform.State) error { return env.checkAutoReview(t, name, &want) },
+		)
+	}
+	runTest(t, resource.TestCase{
+		CheckDestroy: checkAppsGone(t, env),
+		Steps: []resource.TestStep{
+			{Config: config(`{}`), Check: check("10", client.AutoReview{MaxPerDay: 50})},
+			{Config: config(`{}`), ConfigPlanChecks: noChange},
+			{
+				Config:           config(`{ max_per_pr = 3 }`),
+				ConfigPlanChecks: update,
+				Check:            check("3", client.AutoReview{MaxPerDay: 50, MaxPerPR: 3}),
+			},
+			{Config: config(`{ max_per_pr = 3 }`), ConfigPlanChecks: noChange},
+			{
+				// A change to another field keeps it.
+				Config: config(`{ max_per_pr = 3, max_per_day = 10 }`),
+				Check:  check("3", client.AutoReview{MaxPerDay: 10, MaxPerPR: 3}),
+			},
+			{
+				// It holds beside the daily cap off.
+				Config: config(`{ max_per_pr = 50, max_per_day = 10, daily_cap = false }`),
+				Check:  check("50", client.AutoReview{MaxPerDay: 10, MaxPerPR: 50, DailyCap: new(false)}),
+			},
+			{
+				// Taken out, it goes back to the default.
+				Config:           config(`{ max_per_day = 10 }`),
+				ConfigPlanChecks: update,
+				Check:            check("10", client.AutoReview{MaxPerDay: 10}),
+			},
+			{
+				// Set to the default, it plans nothing.
+				Config:           config(`{ max_per_pr = 10, max_per_day = 10 }`),
+				ConfigPlanChecks: noChange,
+			},
+			{
+				Config: config(`{ max_per_pr = 1, max_per_day = 10 }`),
+				Check:  check("1", client.AutoReview{MaxPerDay: 10, MaxPerPR: 1}),
+			},
+			{
+				Config:           appConfig(env, name, ""),
+				ConfigPlanChecks: update,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(appRes, "auto_review"),
+					func(*terraform.State) error { return env.checkAutoReview(t, name, nil) },
+				),
+			},
+		},
+	})
+}
+
+// max_per_pr is sent only when the configuration sets it, even to the
+// default: a create that leaves it out doesn't send it, one that sets it
+// does, a change to another field sends it while it is set and never while
+// it is left out, and taking it out leaves it out of the change, which puts
+// AutoPilot's default back.
+func TestApp_autoReviewMaxPerPRSent(t *testing.T) {
+	env := newTestEnv(t)
+	env.requireFake(t)
+	name := randName()
+	lastBody := func() string {
+		patches := env.fake.RequestsMatching(http.MethodPatch, "/v1/admin/apps/"+name)
+		return mustJSON(t, requestBody(t, patches[len(patches)-1]))
+	}
+	created := func(n string) map[string]any {
+		for _, post := range env.fake.RequestsMatching(http.MethodPost, "/v1/admin/apps") {
+			if body := requestBody(t, post); body["name"] == n {
+				auto, _ := body["auto_review"].(map[string]any)
+				return auto
+			}
+		}
+		return nil
+	}
+	const head = `{"auto_review":{"approve_up_to":null,"can_decide":false,"can_decide_own_pr":false,` +
+		`"events":["opened","ready_for_review"],`
+	expectBody := func(want string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if got := lastBody(); got != want {
+				return fmt.Errorf("body = %s, want %s", got, want)
+			}
+			return nil
+		}
+	}
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: appConfig(env, name, `  auto_review = { max_per_day = 5 }`),
+				Check: func(*terraform.State) error {
+					if auto := created(name); auto == nil || auto["max_per_pr"] != nil {
+						return fmt.Errorf("auto_review = %v, want no max_per_pr", auto)
+					}
+					return nil
+				},
+			},
+			{
+				// Set to the default, it is sent with the next change.
+				Config: appConfig(env, name, `  auto_review = { max_per_day = 6, max_per_pr = 10 }`),
+				Check:  expectBody(head + `"max_per_day":6,"max_per_pr":10}}`),
+			},
+			{
+				Config: appConfig(env, name, `  auto_review = { max_per_day = 6, max_per_pr = 3 }`),
+				Check:  expectBody(head + `"max_per_day":6,"max_per_pr":3}}`),
+			},
+			{
+				Config: appConfig(env, name, `  auto_review = { max_per_day = 7, max_per_pr = 3 }`),
+				Check:  expectBody(head + `"max_per_day":7,"max_per_pr":3}}`),
+			},
+			{
+				// Taken out, it is left out of the change.
+				Config: appConfig(env, name, `  auto_review = { max_per_day = 7 }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(appRes, "auto_review.max_per_pr", "10"),
+					expectBody(head+`"max_per_day":7}}`),
+				),
+			},
+			{
+				Config: appConfig(env, name, `  auto_review = { max_per_day = 8 }`),
+				Check:  expectBody(head + `"max_per_day":8}}`),
+			},
+		},
+	})
+	// A create that sets it sends it, the default too.
+	other := randName()
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{{
+			Config: appConfig(env, other, `  auto_review = { max_per_pr = 10 }`),
+			Check: func(*terraform.State) error {
+				if auto := created(other); auto == nil || auto["max_per_pr"] != float64(10) {
+					return fmt.Errorf("auto_review = %v, want max_per_pr 10", auto)
+				}
+				return nil
+			},
+		}},
+	})
+}
+
+// The plan refuses a max_per_pr AutoPilot refuses, before anything is sent.
+func TestApp_autoReviewMaxPerPRRefusedAtPlan(t *testing.T) {
+	env := newTestEnv(t)
+	env.requireFake(t)
+	for _, n := range []string{"0", "-1", "51"} {
+		runTest(t, resource.TestCase{
+			Steps: []resource.TestStep{{
+				Config:      appConfig(env, randName(), "  auto_review = { max_per_pr = "+n+" }"),
+				ExpectError: expectErr("auto_review.max_per_pr ... must be between 1 and 50"),
+			}},
+		})
+	}
+	if posts := env.fake.RequestsMatching(http.MethodPost, "/v1/admin/apps"); len(posts) != 0 {
+		t.Errorf("%d creates were sent", len(posts))
+	}
+}
+
+// max_per_pr changed outside Terraform shows as a change, and the apply puts
+// it back as the configuration says: the number set, or the default.
+func TestApp_autoReviewMaxPerPRChangedOutsideTerraformIsPutBack(t *testing.T) {
+	env := newTestEnv(t)
+	env.requireFake(t)
+	cases := []struct {
+		config string
+		want   int64
+	}{
+		{`  auto_review = { max_per_pr = 3 }`, 3},
+		{`  auto_review = {}`, 10},
+	}
+	for _, c := range cases {
+		name := randName()
+		config := appConfig(env, name, c.config)
+		runTest(t, resource.TestCase{
+			Steps: []resource.TestStep{
+				{Config: config},
+				{
+					PreConfig: func() {
+						env.fake.ChangeAppOutOfBand(name, func(v *autopilottest.AppView) { v.AutoReview.MaxPerPR = 7 })
+					},
+					Config:           config,
+					ConfigPlanChecks: update,
+					Check: func(*terraform.State) error {
+						if v, _ := env.fake.App(name); v.AutoReview == nil || v.AutoReview.MaxPerPR != c.want {
+							return fmt.Errorf("auto_review = %+v, want max_per_pr %d", v.AutoReview, c.want)
+						}
+						return nil
+					},
+				},
+				{Config: config, PlanOnly: true},
+			},
+		})
+	}
+}
+
+// An imported app's max_per_pr is read into state, so a configuration that
+// sets the same plans nothing, and one that leaves it out plans the default.
+func TestApp_importWithAutoReviewMaxPerPR(t *testing.T) {
+	env := newTestEnv(t)
+	env.requireFake(t)
+	name := randName()
+	env.fake.SeedApp(autopilottest.AppView{
+		Name:       name,
+		AutoReview: &autopilottest.AutoReview{Events: []string{"opened", "ready_for_review"}, MaxPerDay: 50, MaxPerPR: 4},
+	})
+	same := appConfig(env, name, `  auto_review = { max_per_pr = 4 }`)
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config:             same,
+				ResourceName:       appRes,
+				ImportState:        true,
+				ImportStateId:      name,
+				ImportStatePersist: true,
+			},
+			{Config: same, ConfigPlanChecks: noChange},
+			{
+				Config:           appConfig(env, name, `  auto_review = {}`),
+				ConfigPlanChecks: update,
+				Check: func(*terraform.State) error {
+					if v, _ := env.fake.App(name); v.AutoReview == nil || v.AutoReview.MaxPerPR != 10 {
+						return fmt.Errorf("auto_review = %+v, want max_per_pr 10", v.AutoReview)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// An AutoPilot that predates max_per_pr takes auto_review that leaves it
+// out, and plans nothing after, since its answer without the field reads as
+// the default. One that sets it, even to the default, is refused, since it
+// is sent. Rolled back past it, AutoPilot reads as the default: a
+// configuration that still sets another number is refused, one that takes
+// it out applies other changes and plans nothing, and once AutoPilot is
+// rolled forward what it kept shows as a change and the default is put
+// back.
+func TestApp_autoReviewMaxPerPRWithAnOlderAutoPilot(t *testing.T) {
+	base := newTestEnv(t)
+	base.requireFake(t)
+	env, older := olderAutoPilot(t, base, "auto_review/max_per_pr")
+
+	older.Store(true)
+	config := appConfig(env, randName(), `  auto_review = {}`)
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{
+			{Config: config, Check: resource.TestCheckResourceAttr(appRes, "auto_review.max_per_pr", "10")},
+			{Config: config, PlanOnly: true},
+		},
+	})
+	for _, n := range []string{"10", "3"} {
+		runTest(t, resource.TestCase{
+			Steps: []resource.TestStep{{
+				Config:      appConfig(env, randName(), "  auto_review = { max_per_pr = "+n+" }"),
+				ExpectError: expectErr("auto_review ... doesn't know this field"),
+			}},
+		})
+	}
+
+	older.Store(false)
+	name := randName()
+	cfg := func(perPR, dev string) string {
+		return appConfig(env, name, fmt.Sprintf("  developers = %s\n  auto_review = { %s }", hcl(dev), perPR))
+	}
+	alice, bob := randLogin(), randLogin()
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{
+			{Config: cfg("max_per_pr = 3", alice)},
+			{
+				// Rolled back, a configuration that sets it is refused.
+				PreConfig:   func() { older.Store(true) },
+				Config:      cfg("max_per_pr = 3", alice),
+				ExpectError: expectErr("auto_review ... doesn't know this field"),
+			},
+			{
+				// Taken out, the app reads as the default, so nothing shows as
+				// a change.
+				Config:           cfg("", alice),
+				ConfigPlanChecks: noChange,
+			},
+			{
+				// Other changes apply, and nothing is sent for it.
+				Config: cfg("", bob),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(appRes, "auto_review.max_per_pr", "10"),
+					lastAppPatch(t, env, name, map[string]any{"developers": []any{bob}}),
+				),
+			},
+			{Config: cfg("", bob), PlanOnly: true},
+			{
+				// Rolled forward, what AutoPilot kept is put back to the
+				// default.
+				PreConfig:        func() { older.Store(false) },
+				Config:           cfg("", bob),
+				ConfigPlanChecks: update,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(appRes, "auto_review.max_per_pr", "10"),
+					func(*terraform.State) error {
+						if v, _ := env.fake.App(name); v.AutoReview == nil || v.AutoReview.MaxPerPR != 10 {
+							return fmt.Errorf("auto_review = %+v, want max_per_pr 10", v.AutoReview)
+						}
+						return nil
+					},
+				),
+			},
+			{Config: cfg("", bob), PlanOnly: true},
+		},
+	})
+}
+
+// A create for a name AutoPilot already holds is told apart by the daily cap
+// and max_per_pr too, since AutoPilot compares them with the other fields:
+// an app that has either set differs from a configuration that leaves it
+// out, and is the same as one that sets it (which is still not taken over,
+// as no app is).
+func TestApp_autoReviewDailyCapAndMaxPerPRDecideWhetherARecordIsTheSame(t *testing.T) {
+	env := newTestEnv(t)
+	env.requireFake(t)
+	name := randName()
+	env.fake.SeedApp(autopilottest.AppView{
+		Name: name,
+		AutoReview: &autopilottest.AutoReview{
+			Events: []string{"opened", "ready_for_review"}, MaxPerDay: 50, DailyCapOff: true, MaxPerPR: 3,
+		},
+	})
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config:      appConfig(env, name, `  auto_review = { max_per_pr = 3 }`),
+				ExpectError: expectErr("An app with this name already exists ... values that differ from this configuration"),
+			},
+			{
+				Config:      appConfig(env, name, `  auto_review = { daily_cap = false }`),
+				ExpectError: expectErr("An app with this name already exists ... values that differ from this configuration"),
+			},
+			{
+				Config:      appConfig(env, name, `  auto_review = { daily_cap = false, max_per_pr = 3 }`),
+				ExpectError: expectErr("An app with this name already exists ... exactly these values"),
+			},
+		},
+	})
+	if v, _ := env.fake.App(name); v.LockVersion != 1 || v.AutoReview == nil || !v.AutoReview.DailyCapOff || v.AutoReview.MaxPerPR != 3 {
+		t.Errorf("the existing app was changed: lock_version %d, auto_review %+v", v.LockVersion, v.AutoReview)
+	}
+}
+
+// A create that turns the daily cap off and sets max_per_pr, and a change
+// that takes both out, whose answers are lost are sent again and taken as
+// the provider's own: the change, which sends neither, matches an answer
+// with the cap on and the default max_per_pr.
+func TestApp_autoReviewDailyCapAndMaxPerPRLostAnswers(t *testing.T) {
+	env := newTestEnv(t)
+	env.requireFake(t)
+	name := randName()
+	path := "/v1/admin/apps/" + name
+	runTest(t, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() { env.fake.DropNextResponse(http.MethodPost, "/v1/admin/apps") },
+				Config:    appConfig(env, name, `  auto_review = { daily_cap = false, max_per_pr = 3 }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(appRes, "auto_review.daily_cap", "false"),
+					resource.TestCheckResourceAttr(appRes, "auto_review.max_per_pr", "3"),
+					resource.TestCheckResourceAttr(appRes, "lock_version", "1"),
+					func(*terraform.State) error {
+						posts := env.fake.RequestsMatching(http.MethodPost, "/v1/admin/apps")
+						if len(posts) != 2 || posts[0].Status != http.StatusCreated || posts[1].Status != http.StatusOK {
+							return fmt.Errorf("want a 201 whose answer was lost, then a 200 for the same create; got %d creates", len(posts))
+						}
+						return nil
+					},
+				),
+			},
+			{
+				PreConfig: func() { env.fake.DropNextResponse(http.MethodPatch, path) },
+				Config:    appConfig(env, name, `  auto_review = {}`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(appRes, "auto_review.daily_cap", "true"),
+					resource.TestCheckResourceAttr(appRes, "auto_review.max_per_pr", "10"),
+					resource.TestCheckResourceAttr(appRes, "lock_version", "2"),
+					func(*terraform.State) error {
+						patches := env.fake.RequestsMatching(http.MethodPatch, path)
+						if len(patches) != 2 || patches[1].Status != http.StatusOK || patches[1].Header.Get("If-Match") != `"1"` {
+							return fmt.Errorf("want a change whose answer was lost, then the same change answered 200; got %d changes", len(patches))
+						}
+						if v, _ := env.fake.App(name); v.AutoReview == nil || v.AutoReview.DailyCapOff || v.AutoReview.MaxPerPR != 10 {
+							return fmt.Errorf("auto_review = %+v, want the daily cap on and max_per_pr 10", v.AutoReview)
+						}
+						return nil
+					},
+				),
+			},
+		},
 	})
 }
 

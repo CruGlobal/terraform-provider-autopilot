@@ -48,6 +48,10 @@ var (
 	// the most it may be.
 	defaultAutoPerDay int64 = 50
 	maxAutoPerDay     int64 = 200
+	// An app's cap on the automatic reviews of any one pull request in 24
+	// hours: its default, and the most it may be.
+	defaultAutoPerPR int64 = 10
+	maxAutoPerPR     int64 = 50
 	// The most workflows an app may list that may ask for its automatic
 	// reviews.
 	maxAutoWorkflows = 20
@@ -302,11 +306,16 @@ func workflowKey(text string) (key string, ok bool) {
 // run of their own that decides, so a ruleset can require it. OwnPRs is how
 // that check treats AutoPilot's own pull requests: wait, pass or review, and
 // empty is wait. Bots are the bots whose pull requests they take, by login;
-// none (nil or empty) is none.
+// none (nil or empty) is none. DailyCapOff is daily_cap false: MaxPerDay is
+// kept but doesn't hold them back. Its zero value is daily_cap true, the
+// default. MaxPerPR is the cap on any one pull request, which holds either
+// way; zero is the default.
 type AutoReview struct {
 	Events         []string
 	Workflows      []string
 	MaxPerDay      int64
+	DailyCapOff    bool
+	MaxPerPR       int64
 	CanDecide      bool
 	CanDecideOwnPR bool
 	ApproveUpTo    string
@@ -342,9 +351,9 @@ func cloneAutoReview(a *AutoReview) *AutoReview {
 // write AutoPilot takes keeps them); none at all with no event and no
 // workflow; the own pull request's toggle and the gate only with
 // can_decide; own_prs pass or review only with the gate, and otherwise
-// wait; and the bots' logins it reads (AutoPilot only leaves out those that
+// wait; the bots' logins it reads (AutoPilot only leaves out those that
 // don't read; they are also sorted and kept once each here, as for the
-// workflows).
+// workflows); and a cap on each pull request of 0 as the default.
 func storedAutoReview(a *AutoReview) *AutoReview {
 	if a == nil {
 		return nil
@@ -368,6 +377,9 @@ func storedAutoReview(a *AutoReview) *AutoReview {
 	out.CanDecideOwnPR = a.CanDecide && a.CanDecideOwnPR
 	out.Gate = a.CanDecide && a.Gate
 	out.OwnPRs = out.ownPRs()
+	if out.MaxPerPR == 0 {
+		out.MaxPerPR = defaultAutoPerPR
+	}
 	out.Bots = []string{}
 	for _, b := range sortedUnique(a.Bots) {
 		if botLoginPattern.MatchString(b) {
@@ -387,12 +399,13 @@ func sameAutoReview(x, y *AutoReview) bool {
 		return x == y
 	}
 	return slices.Equal(x.Events, y.Events) && slices.Equal(x.Workflows, y.Workflows) && x.MaxPerDay == y.MaxPerDay &&
-		x.CanDecide == y.CanDecide && x.CanDecideOwnPR == y.CanDecideOwnPR && x.ApproveUpTo == y.ApproveUpTo &&
-		x.Gate == y.Gate && x.ownPRs() == y.ownPRs() && slices.Equal(x.Bots, y.Bots)
+		x.DailyCapOff == y.DailyCapOff && x.MaxPerPR == y.MaxPerPR && x.CanDecide == y.CanDecide &&
+		x.CanDecideOwnPR == y.CanDecideOwnPR && x.ApproveUpTo == y.ApproveUpTo && x.Gate == y.Gate && x.ownPRs() == y.ownPRs() && slices.Equal(x.Bots, y.Bots)
 }
 
 // autoReviewJSON is automatic reviews as AutoPilot shows them: every field,
-// the gate included when off, own_prs when wait and the bots when none, or
+// the gate included when off, own_prs when wait, the bots when none, the
+// daily cap when on and the cap on each pull request when the default, or
 // null for none.
 func autoReviewJSON(a *AutoReview) any {
 	if a == nil {
@@ -401,7 +414,8 @@ func autoReviewJSON(a *AutoReview) any {
 	return map[string]any{
 		"events": slices.Clone(a.Events), "workflows": orEmpty(slices.Clone(a.Workflows)), "max_per_day": a.MaxPerDay,
 		"can_decide": a.CanDecide, "can_decide_own_pr": a.CanDecideOwnPR, "approve_up_to": nullable(a.ApproveUpTo),
-		"gate": a.Gate, "own_prs": a.ownPRs(), "bots": orEmpty(slices.Clone(a.Bots)),
+		"gate": a.Gate, "own_prs": a.ownPRs(), "bots": orEmpty(slices.Clone(a.Bots)), "daily_cap": !a.DailyCapOff,
+		"max_per_pr": a.MaxPerPR,
 	}
 }
 
@@ -410,8 +424,10 @@ func autoReviewJSON(a *AutoReview) any {
 // default; the events kept once each, in autoEvents' order, and none only
 // beside a workflow, which needs them sent; the workflows as
 // readAutoWorkflows reads them, and the bots as readAutoBots does, slug
-// being AutoPilot's own App's ("" while it doesn't know it); can_decide_own_pr
-// and approve_up_to only with can_decide; the gate only with can_decide and
+// being AutoPilot's own App's ("" while it doesn't know it); the daily cap
+// true or false, on when left out; the cap on each pull request a whole
+// number from 1 to 50, the default when left out; can_decide_own_pr and
+// approve_up_to only with can_decide; the gate only with can_decide and
 // every event, or a workflow; and own_prs anything but wait only with the
 // gate, checked in that order before the events.
 func readAutoReview(raw json.RawMessage, slug string) (*AutoReview, *refusal) {
@@ -420,10 +436,11 @@ func readAutoReview(raw json.RawMessage, slug string) (*AutoReview, *refusal) {
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return nil, invalid("/auto_review", "is an object with events, workflows, max_per_day, can_decide, can_decide_own_pr, approve_up_to, gate, own_prs and bots, or null")
+		return nil, invalid("/auto_review", "is an object with events, workflows, max_per_day, daily_cap, max_per_pr, can_decide, can_decide_own_pr, approve_up_to, gate, own_prs and bots, or null")
 	}
 	out := AutoReview{
-		Events: slices.Clone(defaultAutoEvents), Workflows: []string{}, MaxPerDay: defaultAutoPerDay, OwnPRs: "wait", Bots: []string{},
+		Events: slices.Clone(defaultAutoEvents), Workflows: []string{}, MaxPerDay: defaultAutoPerDay, MaxPerPR: defaultAutoPerPR,
+		OwnPRs: "wait", Bots: []string{},
 	}
 	_, eventsSent := obj["events"]
 	keys := make([]string, 0, len(obj))
@@ -467,6 +484,13 @@ func readAutoReview(raw json.RawMessage, slug string) (*AutoReview, *refusal) {
 				return nil, invalid(at, "is a whole number from 1 to 200: the most automatic reviews in 24 hours")
 			}
 			out.MaxPerDay = int64(*n)
+		case "max_per_pr":
+			var n *float64
+			if err := json.Unmarshal(obj[k], &n); err != nil || n == nil || *n != math.Trunc(*n) ||
+				*n < 1 || *n > float64(maxAutoPerPR) {
+				return nil, invalid(at, "is a whole number from 1 to 50: the most automatic reviews of one pull request in 24 hours")
+			}
+			out.MaxPerPR = int64(*n)
 		case "can_decide":
 			if out.CanDecide, ref = boolValue(obj[k], at); ref != nil {
 				return nil, ref
@@ -479,6 +503,12 @@ func readAutoReview(raw json.RawMessage, slug string) (*AutoReview, *refusal) {
 			if out.ApproveUpTo, ref = oneOrNull(obj[k], at, riskLevels); ref != nil {
 				return nil, ref
 			}
+		case "daily_cap":
+			var on bool
+			if on, ref = boolValue(obj[k], at); ref != nil {
+				return nil, ref
+			}
+			out.DailyCapOff = !on
 		case "gate":
 			if out.Gate, ref = boolValue(obj[k], at); ref != nil {
 				return nil, ref
